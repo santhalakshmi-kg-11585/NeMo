@@ -20,7 +20,11 @@ from nemo.collections.asr.modules.audio_preprocessing import (
     SpectrogramAugmentation,
 )
 from nemo.collections.asr.modules.beam_search_decoder import BeamSearchDecoderWithLM
-from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder, ConformerEncoderAdapter
+from nemo.collections.asr.modules.conformer_encoder import (
+    ConformerEncoder,
+    ConformerEncoderAdapter,
+    ConformerMultiLayerFeatureExtractor,
+)
 from nemo.collections.asr.modules.conv_asr import (
     ConvASRDecoder,
     ConvASRDecoderClassification,
@@ -45,10 +49,47 @@ from nemo.collections.asr.modules.rnnt import (
 )
 from nemo.collections.asr.modules.squeezeformer_encoder import SqueezeformerEncoder, SqueezeformerEncoderAdapter
 from nemo.collections.asr.modules.ssl_modules import (
-    ConformerMultiLayerFeatureExtractor,
     ConformerMultiLayerFeaturePreprocessor,
     ConvFeatureMaksingWrapper,
     MultiSoftmaxDecoder,
     RandomBlockMasking,
     RandomProjectionVectorQuantizer,
 )
+
+
+__all__ = [
+    'AudioToMelSpectrogramPreprocessor',
+    'AudioToMFCCPreprocessor',
+    'CropOrPadSpectrogramAugmentation',
+    'MaskedPatchAugmentation',
+    'SpectrogramAugmentation',
+    'BeamSearchDecoderWithLM',
+    'ConformerEncoder',
+    'ConformerEncoderAdapter',
+    'ConformerMultiLayerFeatureExtractor',
+    'ConvASRDecoder',
+    'ConvASRDecoderClassification',
+    'ConvASRDecoderReconstruction',
+    'ConvASREncoder',
+    'ConvASREncoderAdapter',
+    'ECAPAEncoder',
+    'ParallelConvASREncoder',
+    'SpeakerDecoder',
+    'ViterbiDecoderWithGraph',
+    'HATJoint',
+    'LSTMDecoder',
+    'MSDD_module',
+    'RNNEncoder',
+    'RNNTDecoder',
+    'RNNTDecoderJointSSL',
+    'RNNTJoint',
+    'SampledRNNTJoint',
+    'StatelessTransducerDecoder',
+    'SqueezeformerEncoder',
+    'SqueezeformerEncoderAdapter',
+    'ConformerMultiLayerFeaturePreprocessor',
+    'ConvFeatureMaksingWrapper',
+    'MultiSoftmaxDecoder',
+    'RandomBlockMasking',
+    'RandomProjectionVectorQuantizer',
+]

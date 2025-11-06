@@ -16,7 +16,7 @@ import math
 import random
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import List, Optional, Set, Tuple
+from typing import Callable, List, Optional, Set, Tuple
 
 import torch
 import torch.distributed
@@ -56,7 +56,7 @@ from nemo.core.neural_types import (
 )
 from nemo.utils import logging
 
-__all__ = ['ConformerEncoder']
+__all__ = ['ConformerEncoder', 'ConformerMultiLayerFeatureExtractor']
 
 
 class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
@@ -1266,44 +1266,54 @@ class ConformerEncoderAdapter(ConformerEncoder, adapter_mixins.AdapterModuleMixi
 
 
 class ConformerMultiLayerFeatureExtractor(NeuralModule, Exportable, AccessMixin):
-    """
-    A wrapper module that extracts features from multiple layers of a ConformerEncoder,
-    by reusing existing mechanisim for interctc loss.
-    To use it, set `layer_idx_list` to  specify the indices of layers to extract from.
-    Also, you can specify an `aggretator` module to aggregate the features from different layers,
-    default not aggregating.
-    """
-
     def __init__(
         self,
         encoder: ConformerEncoder,
-        layer_idx_list: List[int],
-        aggregator: NeuralModule = None,
-        detach: bool = False,
-        convert_to_cpu: bool = False,
+        aggregator: Optional[Callable] = None,
+        layer_idx_list: Optional[List[int]] = None,
     ):
+        """
+        This class is used to extract features from different layers of the ConformerEncoder.
+        Args:
+            encoder: ConformerEncoder instance.
+            aggregator: Aggregator instance. If None, the features are returned as a list.
+            layer_idx_list: List of layer indices to extract features from. If None, all layers are extracted.
+        """
         super().__init__()
         self.encoder = encoder
-        self.layer_idx_list = [int(lyr_idx) for lyr_idx in layer_idx_list]
-        for x in self.layer_idx_list:
-            if x < 0 or x >= len(encoder.layers):
-                raise ValueError(f"layer index {x} out of range [0, {len(encoder.layers)})")
-        self.enc_access_cfg = {
+        self.aggregator = aggregator
+        self.num_layers = len(encoder.layers)
+        self.layer_idx_list = []
+        if not layer_idx_list:
+            layer_idx_list = list(range(self.num_layers))
+        for lid in layer_idx_list:
+            if lid < -self.num_layers or lid >= self.num_layers:
+                raise ValueError(f"Invalid layer index {lid} for ConformerEncoder with {self.num_layers} layers.")
+            if lid < 0:
+                lid = self.num_layers + lid
+            self.layer_idx_list.append(lid)
+        self.layer_idx_list.sort()
+        logging.info(f"Extracting features from layers: {self.layer_idx_list}")
+        self.access_cfg = {
             "interctc": {
                 "capture_layers": self.layer_idx_list,
             },
-            "detach": detach,
-            "convert_to_cpu": convert_to_cpu,
+            "detach": False,
+            "convert_to_cpu": False,
         }
-        self.aggregator = aggregator
+        self._is_access_enabled = False
 
     def forward(
         self, audio_signal, length, cache_last_channel=None, cache_last_time=None, cache_last_channel_len=None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        # pylint: disable=missing-function-docstring
-        old_access_flag = self.is_access_enabled(guid=getattr(self, "model_guid", None))
-        self.update_access_cfg(self.enc_access_cfg, guid=getattr(self, "model_guid", None))
-        self.set_access_enabled(access_enabled=True, guid=getattr(self, "model_guid", None))
+        """
+        Args:
+            same interface as ConformerEncoder.forward()
+        Returns:
+            tuple of aggregated features of shape [B, D, T] and lengths of shape [B]
+        """
+        self.encoder.update_access_cfg(self.access_cfg, guid=getattr(self, "model_guid", None))
+        self.encoder.set_access_enabled(access_enabled=True, guid=getattr(self, "model_guid", None))
 
         _ = self.encoder(
             audio_signal=audio_signal,
@@ -1313,9 +1323,8 @@ class ConformerMultiLayerFeatureExtractor(NeuralModule, Exportable, AccessMixin)
             cache_last_channel_len=cache_last_channel_len,
         )
 
-        # Chunk of code adapted from ConformerEncoder.forward_internal()
         total_registry = {}
-        for module_registry in self.get_module_registry(self.encoder).values():
+        for module_registry in self.encoder.get_module_registry(self.encoder).values():
             for key in module_registry:
                 if key.startswith("interctc/") and key in total_registry:
                     raise RuntimeError(f"layer {key} has been logged multiple times!")
@@ -1329,8 +1338,8 @@ class ConformerMultiLayerFeatureExtractor(NeuralModule, Exportable, AccessMixin)
                 layer_lengths = total_registry[f"interctc/layer_length_{layer_idx}"]
             except KeyError:
                 raise RuntimeError(
-                    f"Intermediate layer {layer_idx} was not captured! "
-                    "Check the layer index and the number of ConformerEncoder layers."
+                    f"Intermediate layer {layer_idx} was not captured! Check the layer index and the number of "
+                    "ConformerEncoder layers."
                 )
             if len(layer_outputs) > 1 or len(layer_lengths) > 1:
                 raise RuntimeError("Make sure encoder.forward is called exactly one time")
@@ -1338,13 +1347,9 @@ class ConformerMultiLayerFeatureExtractor(NeuralModule, Exportable, AccessMixin)
             encoded_len_list.append(layer_lengths[0])  # [B]
 
         self.encoder.reset_registry()
-        self.set_access_enabled(access_enabled=old_access_flag, guid=getattr(self, "model_guid", None))
-        # End of the adapted chunk
-
-        if self.aggregator is not None:
-            return self.aggregator(encoded_list, encoded_len_list)  # Tensor[B,D*L,T], Tensor[B]
-        else:
-            return encoded_list, encoded_len_list  # List[Tensor[B,D,T]], List[Tensor[B]]
+        if self.aggregator is None:
+            return encoded_list, encoded_len_list
+        return self.aggregator(encoded_list, encoded_len_list)
 
 
 # Register any additional information
