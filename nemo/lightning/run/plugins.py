@@ -146,6 +146,126 @@ class FaultTolerancePlugin(run.Plugin):
 
 
 @dataclass(kw_only=True)
+class IsolationTestPlugin(run.Plugin):
+    """
+    A plugin for adding a noise job to the workload job for measuring the impact of noisy neighbors
+    on the performance of the workload.
+
+    Args:
+        num_of_noise_pairs: Number of noise pairs to run
+        min_victims_nodes: Minimum number of victims nodes for isolation test
+        extra_nodes_to_allocate: Extra nodes to allocate for the job to increase the chance of having enough nodes under single leaf switch
+        isolation_container_image: Container image to use for isolation test
+    """
+
+    num_of_noise_pairs: int = 1
+    min_victims_nodes: int = 1
+    extra_nodes_to_allocate: int = 0
+    isolation_container_image: str = "nvcr.io/nvidia/pytorch:25.02-py3"
+
+    def update_number_of_nodes_for_workload_and_noise(self, executor: run.Executor):
+        "Update the number of nodes for the workload and noise"
+        num_of_workload_nodes = executor.nodes
+        num_of_noise_nodes = 2 * self.num_of_noise_pairs
+        total_num_of_nodes = num_of_workload_nodes + num_of_noise_nodes + self.extra_nodes_to_allocate
+
+        # set total number of nodes for sbatch
+        executor.nodes = total_num_of_nodes
+
+        # initialize env vars for workload and noise
+
+        executor.env_vars["NUM_OF_WORKLOAD_NODES"] = str(num_of_workload_nodes)
+        executor.env_vars["NUM_OF_NOISE_NODES"] = str(num_of_noise_nodes)
+        executor.env_vars["MIN_VICTIMS_NODES"] = str(self.min_victims_nodes)
+        executor.env_vars["NOISE_BUILD_TIME"] = str(120)
+
+    def generate_noise_initialization_code(self, job_dir):
+        "Generate the noise preparation and execution code"
+
+        current_file_path = os.path.abspath(__file__)
+        current_directory = os.path.dirname(current_file_path)
+        split_nodes_dir = os.path.join(current_directory, "scripts", "split_nodes")
+
+        noise_cmd = f'''
+
+# Step 1: Save temporary input files
+scontrol show hostnames $SLURM_NODELIST > {job_dir}/allocated_nodes.txt
+scontrol show topo > {job_dir}/topology.txt
+
+# Step 2: Call external Python script
+python {split_nodes_dir}/split_nodes_by_leaf.py --allocated-nodes-file {job_dir}/allocated_nodes.txt --topology-file {job_dir}/topology.txt --strategy compact --workload-a-nodes ${{NUM_OF_WORKLOAD_NODES}} --workload-b-nodes ${{NUM_OF_NOISE_NODES}} --victim-nodes ${{MIN_VICTIMS_NODES}} --output-file {job_dir}/split-nodes.txt
+
+readarray -t SPLIT_NODES_OUTPUT < <(cat {job_dir}/split-nodes.txt)
+WORKLOAD_NODES=${{SPLIT_NODES_OUTPUT[0]}}
+NOISE_NODES=${{SPLIT_NODES_OUTPUT[1]}}
+
+echo "WORKLOAD_NODES: ${{WORKLOAD_NODES}}"
+echo "NOISE_NODES: ${{NOISE_NODES}}"
+
+IFS=',' read -ra NUM_ALLOCATED_WORKLOAD_NODES <<< "$WORKLOAD_NODES"
+IFS=',' read -ra NUM_ALLOCATED_NOISE_NODES <<< "$NOISE_NODES"
+
+# This is here to debug the script and make sure the number of nodes is correct
+NUM_ALLOCATED_WORKLOAD_NODES=${{#NUM_ALLOCATED_WORKLOAD_NODES[@]}}
+NUM_ALLOCATED_NOISE_NODES=${{#NUM_ALLOCATED_NOISE_NODES[@]}}
+
+# Verify that the number of LLM nodes matches expected value
+if [ "${{NUM_ALLOCATED_WORKLOAD_NODES}}" -ne ${{NUM_OF_WORKLOAD_NODES}} ]; then
+    echo "Error: Expected ${{NUM_OF_WORKLOAD_NODES}} for workload A, but got ${{NUM_ALLOCATED_WORKLOAD_NODES}}"
+    exit 1
+fi
+
+# Verify that the number of noisy neighbor nodes matches expected value
+if [ "${{NUM_ALLOCATED_NOISE_NODES}}" -ne ${{NUM_OF_NOISE_NODES}} ]; then
+    echo "Error: Expected ${{NUM_OF_NOISE_NODES}} for workload B, but got ${{NUM_ALLOCATED_NOISE_NODES}}"
+    exit 1
+fi
+
+
+# Step 3: Run the noise job
+mkdir -p {job_dir}/noise
+echo "Launching noise in the background"
+NUMBER_OF_PAIRS=$(($NUM_OF_NOISE_NODES * 4)) # we have 8 GPUS per node, and we want to split to pairs
+  srun --nodes=${{NUM_OF_NOISE_NODES}} --nodelist=${{NOISE_NODES}} --label --ntasks-per-node=8 --output={job_dir}/noise/out.log --error={job_dir}/noise/err.log --export=ALL --mpi=pmix --container-image={self.isolation_container_image} bash -c "NCCL_TESTS_SPLIT=%${{NUMBER_OF_PAIRS}} NCCL_IB_QPS_PER_CONNECTION=4 sendrecv_perf_mpi --nthreads 1 --ngpus 1 --minbytes 4G --maxbytes 4G --stepbytes 1M --op sum --datatype float --root 0 --iters 25 --warmup_iters 1 --agg_iters 1 --average 1 --parallel_init 0 --check 0 --blocking 0 --cudagraph 0 --stepfactor 2 --run_cycles 0 -R 1" &
+
+# wait for the noise to build up
+echo "Waiting ${{NOISE_BUILD_TIME}} seconds for the noise to build up"
+sleep ${{NOISE_BUILD_TIME}}
+
+# Step 4: run the workload with the noise
+echo "Launching workload with noise"
+
+        '''
+        return noise_cmd
+
+    def setup(self, task: run.Partial | run.Script, executor: run.Executor):
+        """Enable the performance environment settings"""
+
+        if isinstance(executor, run.SlurmExecutor):
+            if not executor.additional_parameters:
+                executor.additional_parameters = {}
+            if not executor.srun_args:
+                executor.srun_args = []
+            if not executor.env_vars:
+                executor.env_vars = {}
+
+            # add node numbers to srun args and requirements for workload and noise
+            self.update_number_of_nodes_for_workload_and_noise(executor)
+
+            # add number of nodes and nodelist to srun args
+            executor.srun_args.insert(0, "--nodelist=${WORKLOAD_NODES}")
+            executor.srun_args.insert(0, "--nodes=${NUM_OF_WORKLOAD_NODES}")
+
+            # add noise command
+            noise_cmd = self.generate_noise_initialization_code(executor.tunnel.job_dir)
+            executor.setup_lines = (
+                executor.setup_lines + noise_cmd
+                if (executor.setup_lines and len(executor.setup_lines) > 0)
+                else noise_cmd
+            )
+
+
+@dataclass(kw_only=True)
 class NsysPlugin(run.Plugin):
     """
     A plugin for nsys profiling.
