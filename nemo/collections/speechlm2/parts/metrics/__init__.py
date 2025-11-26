@@ -13,10 +13,17 @@
 # limitations under the License.
 from .asr_bleu import ASRBLEU
 from .bleu import BLEU
+from .token_accuracy import TurnTakingMetrics
+from .results_logger import ResultsLogger
+from .perplexity import Perplexity, ValidationLoss
 from .wer import WER
 
 __all__ = [
     'ASRBLEU',
     'BLEU',
+    'TokenAccuracy',
+    'ResultsLogger',
+    'Perplexity',
+    'ValidationLoss',
     'WER',
 ]
