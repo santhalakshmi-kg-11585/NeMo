@@ -560,14 +560,14 @@ class NGramGPULanguageModel(ModelPT):
             int_dtype = torch.int64
         # buffers: LM (suffix tree) structure
         # arcs data
-        self.register_buffer("from_states", torch.zeros([self.num_arcs_extended], dtype=int_dtype))
-        self.register_buffer("to_states", torch.zeros([self.num_arcs_extended], dtype=int_dtype))
-        self.register_buffer("ilabels", torch.zeros([self.num_arcs_extended], dtype=int_dtype))
+        self.from_states = nn.Buffer(torch.zeros([self.num_arcs_extended], dtype=int_dtype))
+        self.to_states = nn.Buffer(torch.zeros([self.num_arcs_extended], dtype=int_dtype))
+        self.ilabels = nn.Buffer(torch.zeros([self.num_arcs_extended], dtype=int_dtype))
 
         # states data
-        self.register_buffer("backoff_to_states", torch.zeros([self.num_states], dtype=int_dtype))
-        self.register_buffer("start_end_arcs", torch.zeros([self.num_states, 2], dtype=int_dtype))
-        self.register_buffer("state_order", torch.zeros([self.num_states], dtype=int_dtype))
+        self.backoff_to_states = nn.Buffer(torch.zeros([self.num_states], dtype=int_dtype))
+        self.start_end_arcs = nn.Buffer(torch.zeros([self.num_states, 2], dtype=int_dtype))
+        self.state_order = nn.Buffer(torch.zeros([self.num_states], dtype=int_dtype))
 
         self._final_resolved = False
 
@@ -584,6 +584,10 @@ class NGramGPULanguageModel(ModelPT):
         """Stub necessary to create the ModelPT. Not used for LM"""
         pass
 
+    def compatible_with_cuda_graphs(self) -> bool:
+        """True if model can be compiled as a part of CUDA graph, False otherwise"""
+        return self.use_triton
+
     @classmethod
     def from_nemo(
         cls,
@@ -599,7 +603,7 @@ class NGramGPULanguageModel(ModelPT):
             vocab_size: model vocabulary size
             use_triton: allow using Triton implementation; None (default) means "auto" (used if available)
         """
-        model = NGramGPULanguageModel.restore_from(restore_path=str(lm_path), map_location="cpu")
+        model = cls.restore_from(restore_path=str(lm_path), map_location="cpu")
         model._resolve_final()
         assert model.vocab_size == vocab_size
         model.use_triton = use_triton if use_triton is not None else TRITON_AVAILABLE

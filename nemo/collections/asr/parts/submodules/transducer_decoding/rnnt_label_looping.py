@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+from dataclasses import dataclass
 from typing import Any, List, Optional
 
 import numpy as np
@@ -20,6 +21,10 @@ import torch
 import torch.nn.functional as F
 from omegaconf import DictConfig
 
+from nemo.collections.asr.parts.context_biasing.biasing_multi_model import (
+    GPUBiasingMultiModel,
+    GPUBiasingMultiModelBase,
+)
 from nemo.collections.asr.parts.submodules.ngram_lm import NGramGPULanguageModel
 from nemo.collections.asr.parts.submodules.transducer_decoding.label_looping_base import (
     BatchedLabelLoopingState,
@@ -30,6 +35,7 @@ from nemo.collections.asr.parts.submodules.transducer_decoding.label_looping_bas
 from nemo.collections.asr.parts.utils import rnnt_utils
 from nemo.collections.asr.parts.utils.asr_confidence_utils import ConfidenceMethodMixin
 from nemo.core.utils.cuda_python_utils import cu_call, run_nvrtc, with_conditional_node
+from nemo.utils import logging
 
 try:
     from cuda.bindings import runtime as cudart
@@ -82,9 +88,10 @@ class LabelLoopingState:
     alignments: Optional[rnnt_utils.BatchedAlignments] = None  # batched alignments
 
     # for fusion models
-    fusion_states_list: Optional[List[torch.Tensor]] = None
-    fusion_states_candidates_list: Optional[List[torch.Tensor]] = None
-    fusion_scores_list: Optional[List[torch.Tensor]] = None
+    fusion_states_list: list[torch.Tensor]
+    fusion_states_candidates_list: list[torch.Tensor]
+    fusion_scores_list: list[torch.Tensor]
+    multi_biasing_ids: torch.Tensor
 
     def __init__(
         self,
@@ -141,6 +148,10 @@ class LabelLoopingState:
         self.active_mask_any = torch.tensor(True, device=self.device, dtype=torch.bool)
         self.advance_mask_any = torch.tensor(True, device=self.device, dtype=torch.bool)
 
+        self.multi_biasing_ids = torch.full([self.batch_size], fill_value=-1, dtype=torch.long, device=self.device)
+        self.fusion_states_list = []
+        self.fusion_states_candidates_list = []
+        self.fusion_scores_list = []
         self.batched_hyps = rnnt_utils.BatchedHyps(
             batch_size=self.batch_size,
             init_length=self.max_time * max_symbols,
@@ -167,6 +178,13 @@ class LabelLoopingState:
             or self.max_time < encoder_output_projected.shape[1]
             or self.device.index != encoder_output_projected.device.index
         )
+
+
+@dataclass
+class FusionModelWithParams:
+    model: NGramGPULanguageModel | GPUBiasingMultiModelBase
+    alpha: float | None = None
+    is_multi_model: bool = False
 
 
 class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBase, ConfidenceMethodMixin):
@@ -199,6 +217,7 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         allow_cuda_graphs: bool = True,
         fusion_models: Optional[List[NGramGPULanguageModel]] = None,
         fusion_models_alpha: Optional[List[float]] = None,
+        enable_per_stream_biasing: bool = False,
     ):
         """
         Init method.
@@ -212,6 +231,7 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
             confidence_method_cfg: config for the confidence
             fusion_models: list of fusion models (ngram_lm_model and boosting_tree_model)
             fusion_models_alpha: list of fusion model weights (ngram_lm_alpha and boosting_tree_alpha)
+            enable_per_stream_biasing: enable multi-biasing model for per-stream customization
         """
         super().__init__()
         self.decoder = decoder
@@ -232,8 +252,37 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         self.cuda_graphs_mode = None
         self.maybe_enable_cuda_graphs()
 
-        self.fusion_models = fusion_models
-        self.fusion_models_alpha = fusion_models_alpha
+        self.fusion_models = fusion_models or []
+        self.fusion_models_alpha = fusion_models_alpha or []
+
+        self.biasing_multi_model = (
+            GPUBiasingMultiModel(reallocation_callback_fn=self.reset_cuda_graphs_state)
+            if enable_per_stream_biasing
+            else None
+        )
+
+    def _all_fusion_models(
+        self, with_multi_model: bool = True
+    ) -> list[NGramGPULanguageModel | GPUBiasingMultiModelBase]:
+        if with_multi_model and (self.biasing_multi_model is not None):
+            return self.fusion_models + [self.biasing_multi_model]
+        return self.fusion_models
+
+    def _all_fusion_models_with_params(self, with_multi_model: bool = True) -> list[FusionModelWithParams]:
+        models_with_params = [
+            FusionModelWithParams(model=model, alpha=alpha, is_multi_model=False)
+            for model, alpha in zip(self.fusion_models, self.fusion_models_alpha)
+        ]
+        if self.biasing_multi_model is not None and with_multi_model:
+            models_with_params.append(
+                FusionModelWithParams(model=self.biasing_multi_model, alpha=None, is_multi_model=True)
+            )
+        return models_with_params
+
+    def has_fusion_models(self, with_multi_model: bool = True) -> bool:
+        if len(self.fusion_models) > 0:
+            return True
+        return with_multi_model and (self.biasing_multi_model is not None)
 
     def reset_cuda_graphs_state(self):
         """Reset state to release memory (for CUDA graphs implementations)"""
@@ -254,6 +303,7 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         encoder_output: torch.Tensor,
         encoder_output_length: torch.Tensor,
         prev_batched_state: Optional[BatchedLabelLoopingState] = None,
+        multi_biasing_ids: Optional[torch.Tensor] = None,
     ) -> tuple[rnnt_utils.BatchedHyps, Optional[rnnt_utils.BatchedAlignments], BatchedLabelLoopingState]:
         """
         Pure PyTorch implementation
@@ -262,12 +312,14 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
             encoder_output: output from the encoder
             encoder_output_length: lengths of the utterances in `encoder_output`
             prev_batched_state: previous batched decoding state
+            multi_biasing_ids: optional tensor [Batch] with ids of multi-biasing models
         """
         batch_size, max_time, _unused = encoder_output.shape
         device = encoder_output.device
-        if self.fusion_models is not None:
-            for fusion_model in self.fusion_models:
-                fusion_model.to(device)  # fusion_models is nn.Module, but self is not; need to move manually
+        if self.biasing_multi_model is not None and multi_biasing_ids is None:
+            multi_biasing_ids = torch.full([batch_size], fill_value=-1, dtype=torch.long, device=device)
+        for fusion_model in self._all_fusion_models():
+            fusion_model.to(device)  # fusion_models is nn.Module, but self is not; need to move manually
 
         # do not recalculate joint projection, project only once
         encoder_output_projected = self.joint.project_encoder(encoder_output)
@@ -316,17 +368,17 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
                 labels.unsqueeze(1), state, add_sos=False, batch_size=batch_size
             )
             decoder_output = self.joint.project_prednet(decoder_output)  # do not recalculate joint projection
+
             # fusion models
-            if self.fusion_models is not None:
-                fusion_states_list = []
-                for fusion_model in self.fusion_models:
-                    fusion_states_list.append(fusion_model.get_init_states(batch_size=batch_size, bos=True))
-            else:
-                fusion_states_list = None
+            fusion_states_list = []
+            for fusion_model in self._all_fusion_models():
+                fusion_states_list.append(fusion_model.get_init_states(batch_size=batch_size, bos=True))
         else:
             decoder_output = prev_batched_state.predictor_outputs
             state = prev_batched_state.predictor_states
             fusion_states_list = prev_batched_state.fusion_states_list
+
+        fusion_scores_list, fusion_states_candidates_list = [], []
 
         # loop while there are active utterances
         while active_mask.any():
@@ -343,19 +395,24 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
                 .squeeze(1)
             )
             scores, labels = logits.max(-1)
-            if self.fusion_models is not None:
+
+            if self.has_fusion_models():
                 fusion_scores_list, fusion_states_candidates_list = [], []
                 logits_with_fusion = logits.clone()
-                for fusion_idx, fusion_model in enumerate(self.fusion_models):
-                    fusion_scores, fusion_states_candidates = fusion_model.advance(
+                for fusion_idx, fusion_model_with_params in enumerate(self._all_fusion_models_with_params()):
+                    fusion_scores, fusion_states_candidates = fusion_model_with_params.model.advance(
                         states=fusion_states_list[fusion_idx],
+                        **({"model_ids": multi_biasing_ids} if fusion_model_with_params.is_multi_model else {}),
                     )
                     fusion_scores = fusion_scores.to(dtype=float_dtype)
+                    if not fusion_model_with_params.is_multi_model:
+                        fusion_scores *= fusion_model_with_params.alpha
                     # combine logits with fusion model without blank
-                    logits_with_fusion[:, :-1] += self.fusion_models_alpha[fusion_idx] * fusion_scores
+                    logits_with_fusion[:, :-1] += fusion_scores
                     # save fusion scores and states candidates
                     fusion_scores_list.append(fusion_scores)
                     fusion_states_candidates_list.append(fusion_states_candidates)
+
                 # get max scores and labels without blank
                 fusion_scores_max, fusion_labels_max = logits_with_fusion[:, :-1].max(dim=-1)
                 # preserve "blank" / "non-blank" category
@@ -398,11 +455,12 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
                 # get labels (greedy) and scores from current logits, replace labels/scores with new
                 # labels[advance_mask] are blank, and we are looking for non-blank labels
                 more_scores, more_labels = logits.max(dim=-1)
-                if self.fusion_models is not None:
+
+                if self.has_fusion_models():
                     logits_with_fusion = logits.clone()
-                    for fusion_idx, fusion_scores in enumerate(fusion_scores_list):
+                    for fusion_scores in fusion_scores_list:
                         # combined scores with fusion model - without blank
-                        logits_with_fusion[:, :-1] += self.fusion_models_alpha[fusion_idx] * fusion_scores
+                        logits_with_fusion[:, :-1] += fusion_scores
                     # get max scores and labels without blank
                     more_scores_w_fusion, more_labels_w_fusion = logits_with_fusion[:, :-1].max(dim=-1)
                     # preserve "blank" / "non-blank" category
@@ -467,14 +525,13 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
                 active_mask.unsqueeze(-1).unsqueeze(-1), decoder_output, prev_decoder_output, out=decoder_output
             )
 
-            if self.fusion_models is not None:
-                for fusion_idx, fusion_states_candidates in enumerate(fusion_states_candidates_list):
-                    torch.where(
-                        active_mask,
-                        fusion_states_candidates[batch_indices, labels * active_mask],
-                        fusion_states_list[fusion_idx],
-                        out=fusion_states_list[fusion_idx],
-                    )
+            for fusion_states, fusion_states_candidates in zip(fusion_states_list, fusion_states_candidates_list):
+                torch.where(
+                    active_mask,
+                    fusion_states_candidates[batch_indices, labels * active_mask],
+                    fusion_states,
+                    out=fusion_states,
+                )
 
             # stage 4: to avoid infinite looping, go to the next frame after max_symbols emission
             if self.max_symbols is not None:
@@ -546,10 +603,8 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
             fusion_states_list=(
                 [
                     fusion_model.get_init_states(batch_size=batch_size, bos=True).to(device)
-                    for fusion_model in self.fusion_models
+                    for fusion_model in self._all_fusion_models()
                 ]
-                if self.fusion_models
-                else None
             ),
             time_jumps=None,
         )
@@ -578,14 +633,13 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         )
         torch.where(mask, state_after_sos.labels, state.labels, out=state.labels)
         torch.where(mask, state_after_sos.decoded_lengths, state.decoded_lengths, out=state.decoded_lengths)
-        if self.fusion_models is not None:
-            for fusion_idx, fusion_states in enumerate(state.fusion_states_list):
-                torch.where(
-                    mask,
-                    state_after_sos.fusion_states_list[fusion_idx],
-                    fusion_states,
-                    out=state.fusion_states_list[fusion_idx],
-                )
+        for fusion_idx, fusion_states in enumerate(state.fusion_states_list):
+            torch.where(
+                mask,
+                state_after_sos.fusion_states_list[fusion_idx],
+                fusion_states,
+                out=state.fusion_states_list[fusion_idx],
+            )
         return state
 
     def split_batched_state(self, state: BatchedLabelLoopingState) -> list[LabelLoopingStateItem]:
@@ -604,11 +658,7 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
                     predictor_output=state.predictor_outputs[i],
                     label=state.labels[i],
                     decoded_length=state.decoded_lengths[i],
-                    fusion_state_list=(
-                        [fusion_state[i] for fusion_state in state.fusion_states_list]
-                        if state.fusion_states_list is not None
-                        else None
-                    ),
+                    fusion_state_list=([fusion_state[i] for fusion_state in state.fusion_states_list]),
                     time_jump=None,
                 )
             )
@@ -631,16 +681,9 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
                 if item is None:
                     state_items[i] = start_item
 
-        if self.fusion_models is not None:
-            fusion_states_list = []
-            for fusion_idx in range(len(self.fusion_models)):
-                fusion_states_list.append(
-                    torch.stack([item.fusion_state_list[fusion_idx] for item in state_items])
-                    if any(item.fusion_state_list[fusion_idx] is not None for item in state_items)
-                    else None
-                )
-        else:
-            fusion_states_list = None
+        fusion_states_list = []
+        for fusion_idx in range(len(self._all_fusion_models())):
+            fusion_states_list.append(torch.stack([item.fusion_state_list[fusion_idx] for item in state_items]))
 
         batched_state = BatchedLabelLoopingState(
             predictor_states=self.decoder.batch_unsplit_states([item.predictor_state for item in state_items]),
@@ -657,6 +700,7 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         encoder_output: torch.Tensor,
         encoder_output_length: torch.Tensor,
         prev_batched_state: Optional[BatchedLabelLoopingState] = None,
+        multi_biasing_ids: Optional[torch.Tensor] = None,
     ) -> tuple[rnnt_utils.BatchedHyps, Optional[rnnt_utils.BatchedAlignments], BatchedLabelLoopingState]:
         """
         Implementation with CUDA graphs.
@@ -665,9 +709,17 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
             encoder_output: output from the encoder
             encoder_output_length: lengths of the utterances in `encoder_output`
             prev_batched_state: previous batched decoding state
+            multi_biasing_ids: optional tensor [Batch] with ids of multi-biasing models
         """
         assert self.cuda_graphs_mode is not None
+        device = encoder_output.device
 
+        if multi_biasing_ids is None:
+            multi_biasing_ids = torch.full(
+                [encoder_output_length.shape[0]], fill_value=-1, dtype=torch.long, device=device
+            )
+        else:
+            assert self.biasing_multi_model is not None
         # do not recalculate joint projection, project only once
         encoder_output = self.joint.project_encoder(encoder_output)
         current_batch_size = encoder_output.shape[0]
@@ -683,13 +735,15 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
 
         # init or reinit graph
         if self.state is None or self.state.need_reinit(encoder_output):
-            self._graph_reinitialize(encoder_output, encoder_output_length)
+            self._graph_reinitialize(encoder_output)
 
         # copy (projected) encoder output and lengths
         self.state.encoder_output_projected[:current_batch_size, :current_max_time, ...].copy_(encoder_output)
         self.state.encoder_output_length[: encoder_output_length.shape[0]].copy_(encoder_output_length)
         # set length to zero for elements outside the current batch
         self.state.encoder_output_length[current_batch_size:].fill_(0)
+        if self.biasing_multi_model is not None:
+            self.state.multi_biasing_ids.copy_(multi_biasing_ids)
 
         self._init_decoding_state(current_batch_size=current_batch_size, prev_batched_state=prev_batched_state)
 
@@ -743,11 +797,7 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
                 else self.state.encoder_output_length
                 + F.pad(prev_batched_state.decoded_lengths, (0, pad_batch_size), value=0)
             ),
-            fusion_states_list=(
-                [fusion_state.clone() for fusion_state in self.state.fusion_states_list]
-                if self.state.fusion_states_list is not None
-                else None
-            ),
+            fusion_states_list=([fusion_state.clone() for fusion_state in self.state.fusion_states_list]),
             time_jumps=None,
         )
 
@@ -800,7 +850,6 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
     def _graph_reinitialize(
         self,
         encoder_output_projected: torch.Tensor,
-        encoder_output_length: torch.Tensor,
     ):
         batch_size, max_time, encoder_dim = encoder_output_projected.shape
 
@@ -833,34 +882,41 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         self.state.decoder_output_after_sos = self.joint.project_prednet(decoder_output)
         self.state.decoder_output = self.state.decoder_output_after_sos.clone()
 
-        if self.fusion_models is not None:
-            # init fusion models states and scores
-            self.state.fusion_states_list = []
-            self.state.fusion_states_candidates_list = []
-            self.state.fusion_scores_list = []
-            device = encoder_output_projected.device
-            float_dtype = encoder_output_projected.dtype
+        # init fusion models states and scores
+        self.state.fusion_states_list = []
+        self.state.fusion_states_candidates_list = []
+        self.state.fusion_scores_list = []
+        device = encoder_output_projected.device
+        float_dtype = encoder_output_projected.dtype
 
-            for fusion_model in self.fusion_models:
-                vocab_size = fusion_model.vocab_size
-                fusion_model.to(device)  # fusion_models is nn.Module, but self is not; need to move manually
-                self.state.fusion_states_list.append(
-                    fusion_model.get_init_states(batch_size=self.state.batch_size, bos=True)
-                )
-                self.state.fusion_states_candidates_list.append(
-                    torch.zeros([batch_size, vocab_size], dtype=torch.long, device=device)
-                )
+        for fusion_model in self._all_fusion_models():
+            vocab_size = fusion_model.vocab_size
+            fusion_model.to(device)  # fusion_models is nn.Module, but self is not; need to move manually
+            self.state.fusion_states_list.append(
+                fusion_model.get_init_states(batch_size=self.state.batch_size, bos=True)
+            )
+            self.state.fusion_states_candidates_list.append(
+                torch.zeros([batch_size, vocab_size], dtype=torch.long, device=device)
+            )
 
-                self.state.fusion_scores_list.append(
-                    torch.zeros([batch_size, vocab_size], dtype=float_dtype, device=device)
-                )
+            self.state.fusion_scores_list.append(
+                torch.zeros([batch_size, vocab_size], dtype=float_dtype, device=device)
+            )
 
         # warmup before graph compilation
         if self.cuda_graphs_mode is not self.CudaGraphsMode.NO_GRAPHS:
             self._warmup_for_cuda_graphs()
 
         if self.cuda_graphs_mode is self.CudaGraphsMode.FULL_GRAPH:
-            self._full_graph_compile()
+            try:
+                self._full_graph_compile()
+            except RuntimeError as e:
+                logging.warning(
+                    f"Full CUDA graph compilation failed: {e}. "
+                    "Falling back to native PyTorch CUDA graphs. Decoding will be slower."
+                )
+                self.cuda_graphs_mode = self.CudaGraphsMode.NO_WHILE_LOOPS
+                self._partial_graphs_compile()
         elif self.cuda_graphs_mode is self.CudaGraphsMode.NO_WHILE_LOOPS:
             self._partial_graphs_compile()
         elif self.cuda_graphs_mode is self.CudaGraphsMode.NO_GRAPHS:
@@ -992,12 +1048,12 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
                 src_states=self.state.decoder_state_after_sos, dst_states=self.state.decoder_state
             )
             self.state.decoder_output.copy_(self.state.decoder_output_after_sos)
+
             # init fusion models states
-            if self.fusion_models is not None:
-                for fusion_model_idx, fusion_model in enumerate(self.fusion_models):
-                    self.state.fusion_states_list[fusion_model_idx].copy_(
-                        fusion_model.get_init_states(batch_size=self.state.batch_size, bos=True)
-                    )
+            for fusion_model_idx, fusion_model in enumerate(self._all_fusion_models()):
+                self.state.fusion_states_list[fusion_model_idx].copy_(
+                    fusion_model.get_init_states(batch_size=self.state.batch_size, bos=True)
+                )
         else:
             # labels
             self.state.labels[:current_batch_size].copy_(prev_batched_state.labels[:current_batch_size])
@@ -1010,12 +1066,12 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
             self.state.decoder_output[:current_batch_size].copy_(
                 prev_batched_state.predictor_outputs[:current_batch_size]
             )
+
             # init fusion models states
-            if self.fusion_models is not None:
-                for fusion_model_idx, fusion_model in enumerate(self.fusion_models):
-                    self.state.fusion_states_list[fusion_model_idx][:current_batch_size].copy_(
-                        prev_batched_state.fusion_states_list[fusion_model_idx][:current_batch_size]
-                    )
+            for fusion_model_idx, fusion_model in enumerate(self._all_fusion_models()):
+                self.state.fusion_states_list[fusion_model_idx][:current_batch_size].copy_(
+                    prev_batched_state.fusion_states_list[fusion_model_idx][:current_batch_size]
+                )
 
     def _before_outer_loop(self):
         """Clear state and compute initial active mask"""
@@ -1055,16 +1111,18 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         # same as: scores, labels = logits.max(-1)
         torch.max(logits, dim=-1, out=(self.state.scores, self.state.labels))
 
-        if self.fusion_models is not None:
-            for fusion_model_idx, fusion_model in enumerate(self.fusion_models):
+        if self.has_fusion_models():
+            for fusion_model_idx, fusion_model_with_params in enumerate(self._all_fusion_models_with_params()):
                 # get fusion scores/states
-                fusion_scores, fusion_states_candidates = fusion_model.advance(
+                fusion_scores, fusion_states_candidates = fusion_model_with_params.model.advance(
                     states=self.state.fusion_states_list[fusion_model_idx]
                 )
+                if not fusion_model_with_params.is_multi_model:
+                    fusion_scores *= fusion_model_with_params.alpha
                 self.state.fusion_states_candidates_list[fusion_model_idx].copy_(fusion_states_candidates)
                 self.state.fusion_scores_list[fusion_model_idx].copy_(fusion_scores.to(dtype=self.state.float_dtype))
                 # update logits with fusion scores
-                logits[:, :-1] += self.fusion_models_alpha[fusion_model_idx] * fusion_scores
+                logits[:, :-1] += fusion_scores
             # get labels (greedy) and scores from current logits, replace labels/scores with new
             scores_w_fusion, labels_w_fusion = logits[:, :-1].max(dim=-1)
             # preserve "blank" / "non-blank" category
@@ -1124,10 +1182,10 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         # labels[advance_mask] are blank, and we are looking for non-blank labels
         more_scores, more_labels = logits.max(-1)
 
-        if self.fusion_models is not None:
+        if self.has_fusion_models():
             for fusion_model_idx, fusion_scores in enumerate(self.state.fusion_scores_list):
                 # update logits with fusion scores
-                logits[:, :-1] += self.fusion_models_alpha[fusion_model_idx] * fusion_scores
+                logits[:, :-1] += fusion_scores
             # # get labels (greedy) and scores from current logits, replace labels/scores with new
             more_scores_w_fusion, more_labels_w_fusion = logits[:, :-1].max(dim=-1)
             # preserve "blank" / "non-blank" category
@@ -1176,15 +1234,14 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
 
     def _after_inner_loop_select_fusion_states(self):
         """Stage 3.2: Select fusion states with new labels"""
-        if self.fusion_models is not None:
-            for fusion_model_idx, fusion_states_candidates in enumerate(self.state.fusion_states_candidates_list):
-                # select necessary fusion states based on chosen labels
-                torch.where(
-                    self.state.active_mask,
-                    fusion_states_candidates[self.state.batch_indices, self.state.labels * self.state.active_mask],
-                    self.state.fusion_states_list[fusion_model_idx],
-                    out=self.state.fusion_states_list[fusion_model_idx],
-                )
+        for fusion_model_idx, fusion_states_candidates in enumerate(self.state.fusion_states_candidates_list):
+            # select necessary fusion states based on chosen labels
+            torch.where(
+                self.state.active_mask,
+                fusion_states_candidates[self.state.batch_indices, self.state.labels * self.state.active_mask],
+                self.state.fusion_states_list[fusion_model_idx],
+                out=self.state.fusion_states_list[fusion_model_idx],
+            )
 
     def _after_inner_loop_get_decoder_output(self):
         """Stage 3.3: Get decoder (prediction network) output using new labels"""
