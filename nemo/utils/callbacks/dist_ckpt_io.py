@@ -92,12 +92,16 @@ class AsyncFinalizableCheckpointIO(_WrappingCheckpointIO):
     AsyncCheckpointIO does). Allows to perform a (synchronous) finalization
     function after all ranks finish checkpoint saving.
 
+    This wrapper always creates the AsyncCallsQueue with persistent workers. This is known
+    to increase memory usage, and sometimes leads to out of memory errors.
+
     NOTE: for correctness, this plugin must be used together with the
     AsyncFinalizerCallback callback which performs the finalization checks.
 
     Args:
         checkpoint_io (CheckpointIO): wrapped checkpoint_io object. Must be
             of type AsyncCompatibleCheckpointIO.
+        persistent_workers (bool): whether to use persistent workers for checkpoint writing. Defaults to False.
     Requires the underlying checkpoint_io.save_checkpoint to return save_fn, save_args, finalize_fn.
     """
 
@@ -108,7 +112,7 @@ class AsyncFinalizableCheckpointIO(_WrappingCheckpointIO):
             raise ValueError(f'Incompatible wrapped checkpoint_io type: {type(checkpoint_io)}')
 
         super().__init__(checkpoint_io)
-        self.async_calls_queue = AsyncCallsQueue()
+        self.async_calls_queue = AsyncCallsQueue(persistent=True)
 
     def save_checkpoint(
         self,
@@ -166,6 +170,7 @@ class AsyncFinalizableCheckpointIO(_WrappingCheckpointIO):
         if self.async_calls_queue.get_num_unfinalized_calls() > 0:
             # Can't do finalization now because some ranks might be lost
             logging.warning('Some async checkpoint saves might be not finalized properly.')
+        self.async_calls_queue.close()
 
 
 class AsyncFinalizerCallback(Callback):
