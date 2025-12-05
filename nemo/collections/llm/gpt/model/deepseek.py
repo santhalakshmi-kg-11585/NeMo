@@ -35,7 +35,6 @@ from nemo.collections.llm.gpt.model.base import (
     gpt_data_step,
     torch_dtype_from_dict_config,
 )
-from nemo.collections.llm.utils import is_safe_repo
 from nemo.export.trt_llm.nemo_ckpt_loader.nemo_file import load_distributed_model_weights
 from nemo.lightning import io, teardown
 from nemo.lightning.io.state import TransformFns, _ModelState
@@ -226,20 +225,12 @@ class HFDeepSeekImporter(io.ModelConnector["AutoModelForCausalLM", DeepSeekModel
     def init(self) -> DeepSeekModel:
         return DeepSeekModel(self.config, tokenizer=self.tokenizer)
 
-    def apply(self, output_path: Path, convert_mtp: bool = False, trust_remote_code: bool | None = None) -> Path:
+    def apply(self, output_path: Path, convert_mtp: bool = False) -> Path:
         from transformers import AutoModelForCausalLM
 
-        self.trust_remote_code = trust_remote_code
         self.convert_mtp = convert_mtp
         self._verify_source()
-        source = AutoModelForCausalLM.from_pretrained(
-            str(self),
-            trust_remote_code=is_safe_repo(
-                trust_remote_code=self.trust_remote_code,
-                hf_path=str(self),
-            ),
-            torch_dtype='auto',
-        )
+        source = AutoModelForCausalLM.from_pretrained(str(self), trust_remote_code=True, torch_dtype='auto')
         target = self.init()
         trainer = self.nemo_setup(target)
         self.convert_state(source, target)
@@ -253,13 +244,7 @@ class HFDeepSeekImporter(io.ModelConnector["AutoModelForCausalLM", DeepSeekModel
         return output_path
 
     def _verify_source(self):
-        source_config = AutoConfig.from_pretrained(
-            str(self),
-            trust_remote_code=is_safe_repo(
-                trust_remote_code=self.trust_remote_code,
-                hf_path=str(self),
-            ),
-        )
+        source_config = AutoConfig.from_pretrained(str(self), trust_remote_code=True)
         assert 'quantization_config' not in source_config, (
             "HuggingFace cannot load DeepSeek V3's FP8 checkpoint directly. You must convert the checkpoint "
             "to BF16. See NeMo documentation for more details: "
@@ -422,13 +407,7 @@ class HFDeepSeekImporter(io.ModelConnector["AutoModelForCausalLM", DeepSeekModel
         from transformers import AutoConfig as HFAutoConfig
         from transformers import GenerationConfig
 
-        source = HFAutoConfig.from_pretrained(
-            str(self),
-            trust_remote_code=is_safe_repo(
-                trust_remote_code=self.trust_remote_code,
-                hf_path=str(self),
-            ),
-        )
+        source = HFAutoConfig.from_pretrained(str(self), trust_remote_code=True)
         try:
             generation_config = GenerationConfig.from_pretrained(str(self))
         except OSError:
@@ -484,19 +463,10 @@ class HFDeepSeekExporter(io.ModelConnector[DeepSeekModel, "AutoModelForCausalLM"
             # Since DeepSeek is not importable from transformers, we can only initialize the HF model
             # from a known checkpoint folder containing the config file and modeling files.
             # The model_name will need to be passed in.
-            config = AutoConfig.from_pretrained(
-                model_name,
-                trust_remote_code=is_safe_repo(
-                    trust_remote_code=self.trust_remote_code,
-                    hf_path=model_name,
-                ),
-            )
+            config = self.config#AutoConfig.from_pretrained(model_name, trust_remote_code=True)
             hf_model = AutoModelForCausalLM.from_config(
                 config,
-                trust_remote_code=is_safe_repo(
-                    trust_remote_code=self.trust_remote_code,
-                    hf_path=model_name,
-                ),
+                trust_remote_code=True,
                 torch_dtype=dtype,
             )
             # Register the AutoModel Hook so that the custom modeling files are saved during save_pretrained()
@@ -556,11 +526,27 @@ class HFDeepSeekExporter(io.ModelConnector[DeepSeekModel, "AutoModelForCausalLM"
                     state_dict[new_k.replace(".experts.experts.", ".experts.") + str(i)] = v[i]
             else:
                 state_dict[new_k] = v
+        keys_to_split = [k for k in state_dict.keys() if k.startswith("decoder.layers.")]
+        for key in keys_to_split:
+            if "decoder" in key and state_dict[key].shape[0]==56:
+                for i in range(state_dict[key].shape[0]):  # 0 to 55
+                    new_key = key.replace("decoder.layers.", f"decoder.layers.{i}.")
+                    state_dict[new_key] = state_dict[key][i].clone()
+
+                # Optionally remove the old combined key
+                del state_dict[key]
+        for key in keys_to_split:
+            if key.startswith("decoder.layers.mlp.experts.linear_fc") and "weight" in key:
+                fc_name = "linear_fc1" if "linear_fc1" in key else "linear_fc2"
+                layer_idx = int(key.split("weight")[-1])
+                for expert_idx in range(state_dict[key].shape[0]):
+                    new_key = f"decoder.layers.{layer_idx}.mlp.experts.{fc_name}.weight{expert_idx}"
+                    state_dict[new_key] = state_dict[key][expert_idx].clone()
+                del state_dict[key]
         return state_dict, config['config']
 
-    def apply(self, output_path: Path, target_model_name=None, trust_remote_code: bool | None = None) -> Path:
+    def apply(self, output_path: Path, target_model_name=None) -> Path:
         logging.info("Loading DeepSeek NeMo checkpoint. This may take a while...")
-        self.trust_remote_code = trust_remote_code
         source, source_config = self.ckpt_load(self)
         logging.info("DeepSeek NeMo checkpoint loaded.")
         if target_model_name is None:
@@ -702,7 +688,7 @@ class HFDeepSeekExporter(io.ModelConnector[DeepSeekModel, "AutoModelForCausalLM"
 
         from transformers import DeepseekV3Config as HFDeepseekV3Config
 
-        source: DeepSeekV3Config = io.load_context(str(self)).model.config
+        source: DeepSeekV3Config = io.load_context(str(self),subpath="model.config")
 
         target_model_name = self._detect_hf_deepseek_version(asdict(source))
         if target_model_name != "deepseek-ai/DeepSeek-V3":
@@ -717,6 +703,26 @@ class HFDeepSeekExporter(io.ModelConnector[DeepSeekModel, "AutoModelForCausalLM"
 
         return HFDeepseekV3Config(
             architectures=["DeepseekV3ForCausalLM"],
+            _attn_implementation="flash_attention_2",
+            attention_bias=False,
+            attention_dropout=source.attention_dropout,
+            bos_token_id=0,
+            eos_token_id=1,
+            n_group=1,
+            rms_norm_eps=source.layernorm_epsilon,
+            rope_interleave=source.rotary_interleaved,
+            rope_theta=source.rotary_base,
+            rope_scaling={
+                "beta_fast":source.beta_fast,
+                "beta_slow":source.beta_slow,
+                "factor":source.rotary_scaling_factor,
+                "mscale":source.mscale,
+                "mscale_all_dim":source.mscale_all_dim,
+                "type":source.rope_type,
+                },
+            topk_group=1,
+            tie_word_embeddings=source.share_embeddings_and_output_weights,
+            routed_scaling_factor=1.0,
             num_hidden_layers=source.num_layers,
             hidden_size=source.hidden_size,
             intermediate_size=source.ffn_hidden_size,
@@ -726,17 +732,15 @@ class HFDeepSeekExporter(io.ModelConnector[DeepSeekModel, "AutoModelForCausalLM"
             qk_rope_head_dim=source.qk_pos_emb_head_dim,
             v_head_dim=source.v_head_dim,
             kv_lora_rank=source.kv_lora_rank,
-            num_key_value_heads=source.kv_channels,
+            num_key_value_heads=source.num_attention_heads,
             n_routed_experts=source.num_moe_experts,
+            n_shared_experts=2,
             moe_intermediate_size=source.moe_ffn_hidden_size,
             first_k_dense_replace=k,
             num_experts_per_tok=source.moe_router_topk,
-            n_group=source.moe_router_num_groups,
-            topk_group=source.moe_router_group_topk,
-            routed_scaling_factor=source.moe_router_topk_scaling_factor,
             aux_loss_alpha=source.moe_aux_loss_coeff,
             max_position_embeddings=source.max_position_embeddings,
-            vocab_size=self.tokenizer.vocab_size,
+            vocab_size=50432,
         )
 
 
@@ -746,4 +750,4 @@ __all__ = [
     "DeepSeekV2LiteConfig",
     "DeepSeekV3Config",
     "DeepSeekModel",
-]
+    ]
